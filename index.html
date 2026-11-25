@@ -1265,10 +1265,13 @@ REPOFIXO.feito ||= {};
 const saveRepoFixo = () => storeSafe("repofixo", REPOFIXO);
 const COB_PULLED = new Set();   // dias em que a planilha já foi consultada (só aplica o quadro fixo depois, pra não atropelar outro aparelho)
 /* marca o dia como alterado e manda pra planilha (se ligada) */
-function cobMexeu(d){ COBAT[d] = Date.now(); storeSafe("cobat", COBAT); cobSyncLater(d); }
+function cobMexeu(d){ COBAT[d] = Math.max(Date.now(), (COBSYNC[d] || 0) + 1, (COBAT[d] || 0) + 1); storeSafe("cobat", COBAT); COBSUJO[d] = COBAT[d]; storeSafe("cobsujo", COBSUJO); cobSyncLater(d); }
 /* quando o próprio app mexe (quadro fixo / preenchimento automático) não carimba data nova:
    assim um aparelho que só abriu o dia nunca passa por cima das escolhas feitas em outro */
 let COBSYNC = store.get("cobsync", {});   // dia -> data da versão que este aparelho já casou com a planilha
+/* dia -> versão local que ainda não chegou na planilha (não depende do relógio de outro aparelho) */
+let COBSUJO = store.get("cobsujo", null);
+if (!COBSUJO){ COBSUJO = {}; Object.keys(COBAT).forEach(d => { if ((COBAT[d] || 0) > (COBSYNC[d] || 0)) COBSUJO[d] = COBAT[d]; }); store.set("cobsujo", COBSUJO); }
 /* mesmo banco do app Controle de Diaristas (kuehne-diaristas) — leitura pública, sem CPF */
 const DIAR_DB = {url:"https://wimqujskqgabjboihiei.supabase.co", key:"sb_publishable_9fcTqUHHJK8R3ebe_l1lXQ_LQwmWWlI", table:"historico_diarias"};
 function cobCfg(){ const c = store.get("cobcfg", null); return (c && c.url && c.key) ? {table:"historico_diarias", ...c} : {...DIAR_DB}; }
@@ -1380,6 +1383,10 @@ function cobState(d){
   });
   // 4) reposição de quadro: mesma proteção
   const rep = REPO[d] || []; let repChanged = false;
+  /* a escolha feita na ABS / escala Meli vale mais que a vaga automática: se a vaga automática pegou
+     um diarista que está escolhido numa ABS (mesmo que a ABS ainda esteja carregando) ou no Meli, ela é esvaziada */
+  const escolhidos = new Set([...Object.values(at), ...mel.map(m => m.k)]);
+  rep.forEach(m => { if (m.k && m.auto && escolhidos.has(m.k)){ Object.assign(m, {k:"", nome:"", id:"", hor:"", turno:""}); repChanged = true; } });
   rep.forEach(m => {
     if (!m.k) return;
     let x = findDiar(m.k, {did: m.id, dn: m.nome});
@@ -1393,11 +1400,12 @@ function cobState(d){
   const byKey = new Map(list.map(x => [dKey(x), x]));
   const meliSet = new Set(mel.map(m => m.k));
   const repoSet = new Set(rep.filter(m => m.k && byKey.has(m.k)).map(m => m.k));
-  const used = new Map(); Object.entries(at).forEach(([ak, dk]) => { if (valid.has(ak) && byKey.has(dk) && !meliSet.has(dk) && !repoSet.has(dk)) used.set(dk, ak); });
+  const used = new Map(); Object.entries(at).forEach(([ak, dk]) => { if (valid.has(ak) && byKey.has(dk) && !meliSet.has(dk)) used.set(dk, ak); });
+  used.forEach((ak, dk) => repoSet.delete(dk));
   const meli = mel.map(m => byKey.get(m.k)).filter(Boolean);
-  const repo = rep.map(m => ({ant: m.ant || "", x: m.k ? byKey.get(m.k) || null : null}));
+  const repo = rep.map(m => ({ant: m.ant || "", x: m.k && repoSet.has(m.k) ? byKey.get(m.k) || null : null}));
   const livres = list.filter(x => !used.has(dKey(x)) && !meliSet.has(dKey(x)) && !repoSet.has(dKey(x)));
-  return {rows, list, byKey, at, used, livres, meli, meliSet, repo, repoSet};
+  return {rows, list, byKey, at, used, livres, meli, meliSet, repo, repoSet, escolhidos};
 }
 
 /* lê lista colada: Groot ID + nome (+ turno/horário opcionais) */
@@ -1551,7 +1559,7 @@ function aplicaQuadroFixo(d){
 /* preenche as vagas automáticas vazias com os primeiros diaristas livres (★ horário perto da escala primeiro) */
 function preencheRepoAuto(d, st){
   const r = REPO[d] || []; if (!r.some(m => m.auto && !m.k)) return false;
-  const livres = [...st.livres]; let mudou = false;
+  const livres = st.livres.filter(x => !st.escolhidos.has(dKey(x))); let mudou = false;
   r.forEach(m => {
     if (!m.auto || m.k || !livres.length) return;
     const hr = horMin(horDaChave(chaveDaEscala(m.ant)));
@@ -1830,16 +1838,35 @@ function cobFlush(){
 }
 addEventListener("pagehide", cobFlush);
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") cobFlush(); });
+async function cobLer(d){
+  const url = cobSheetUrl();
+  const j = await (await fetch(`${url}${url.includes("?") ? "&" : "?"}acao=ler&dia=${d}&_=${Date.now()}`, {cache:"no-store", signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined})).json();
+  return j && j.ok ? j : null;
+}
+const COB_PUSHING = new Map();
 async function cobPush(d){
   const url = cobSheetUrl(); if (!url) return null;
   if (COB_TIMERS.has(d)){ clearTimeout(COB_TIMERS.get(d)); COB_TIMERS.delete(d); }
-  const pl = cobPayload(d);
+  if (COB_PUSHING.has(d)){ await COB_PUSHING.get(d).catch(() => {}); }
+  const p = cobPush0(d, url); COB_PUSHING.set(d, p);
+  try{ return await p; } finally{ if (COB_PUSHING.get(d) === p) COB_PUSHING.delete(d); }
+}
+async function cobPush0(d, url){
   COB_SYNC = {...COB_SYNC, st:"salvando"}; cobSyncInfo();
   try{
+    // outro aparelho gravou depois da última vez que este casou com a planilha? junta antes (as escolhas daqui valem)
+    try{
+      const r = await cobLer(d);
+      if (r && r.estado && r.at && r.at !== (COBSYNC[d] || 0)){ cobJunta(d, r.estado); cobSalvaTudo(d, r.estado); COBAT[d] = Math.max(Date.now(), r.at + 1, (COBAT[d] || 0)); storeSafe("cobat", COBAT); }
+    }catch(e){ console.warn("leitura antes de gravar", e); }
+    const sujo = COBSUJO[d];
+    const pl = cobPayload(d);
     const res = await fetch(url, {method:"POST", body: JSON.stringify(pl)});
     const j = await res.json();
     if (!j.ok) throw new Error(j.erro || "a planilha recusou");
     COBSYNC[d] = pl.at; storeSafe("cobsync", COBSYNC);
+    if (COBSUJO[d] === sujo){ delete COBSUJO[d]; storeSafe("cobsujo", COBSUJO); }   // se mexeu de novo enquanto gravava, continua pendente
+    if (S.cday === d && S.tab === "cob") renderCob();
     COB_SYNC = {st:"ok", at:Date.now(), err:""}; cobSyncInfo();
     return j.url;
   }catch(e){ COB_SYNC = {st:"erro", at:COB_SYNC.at, err:e.message}; cobSyncInfo(); return null; }
@@ -1854,23 +1881,29 @@ async function cobPull0(d){
   try{
     const j = await (await fetch(`${url}${url.includes("?") ? "&" : "?"}acao=ler&dia=${d}&_=${Date.now()}`, {cache:"no-store", signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined})).json();
     if (!j.ok) return;
-    if (COB_TIMERS.has(d)) return;   // tem mudança local esperando pra subir: ela vai na frente
-    const pendente = (COBAT[d] || 0) > (COBSYNC[d] || 0) && cobTemEscolha(d);   // escolhas daqui que a planilha ainda não tem
-    if (!j.estado || !(j.at > (COBAT[d] || 0))){ if (pendente) cobPush(d); return; }
+    if (COB_TIMERS.has(d) || COB_PUSHING.has(d)) return;   // tem mudança local subindo: ela vai na frente (e junta antes de gravar)
+    const pendente = !!COBSUJO[d];   // escolhas daqui que a planilha ainda não tem
+    // só usa a planilha se ela mudou desde a última vez que este aparelho casou com ela (sem comparar relógios)
+    if (!j.estado || !j.at || j.at === (COBSYNC[d] || 0)){ if (pendente) cobPush(d); return; }
     const e = j.estado;
-    if (pendente) cobJunta(d, e);
+    // planilha vazia não apaga escolhas daqui: junta e manda de volta
+    const junta = pendente || (!cobRemotoTemEscolha(e) && cobTemEscolha(d));
+    if (junta) cobJunta(d, e);
     else { ATRIB[d] = e.atrib || {}; ATRIBM[d] = e.atribm || {}; MELI[d] = e.meli || []; if (e.repo) REPO[d] = e.repo; }
-    saveRepo();
-    if (!DIAR[d]) DIAR[d] = {list: [], src: "lista", at: Date.now()};
-    const man = semDuplicar(e.manuais || [], DIAR[d].list);
-    if (man.length){ DIAR[d].list.push(...man); DIAR[d].list.sort((a,b) => a.nome.localeCompare(b.nome, "pt-BR")); saveDiar(); }
-    saveAtrib(); saveMeli();
-    if (pendente){ COBAT[d] = Math.max(Date.now(), j.at + 1); storeSafe("cobat", COBAT); cobPush(d); }
+    cobSalvaTudo(d, e);
+    if (junta){ COBSYNC[d] = j.at; storeSafe("cobsync", COBSYNC); cobMexeu(d); cobPush(d); }
     else { COBAT[d] = j.at; COBSYNC[d] = j.at; storeSafe("cobat", COBAT); storeSafe("cobsync", COBSYNC); }
     COB_SYNC = {st:"ok", at:Date.now(), err:""};
     if (S.cday === d && S.tab === "cob") renderCob();
   }catch(e){ console.warn("planilha da cobertura", e); }
 }
+function cobSalvaTudo(d, e){
+  if (!DIAR[d]) DIAR[d] = {list: [], src: "lista", at: Date.now()};
+  const man = semDuplicar(e.manuais || [], DIAR[d].list);
+  if (man.length){ DIAR[d].list.push(...man); DIAR[d].list.sort((a,b) => a.nome.localeCompare(b.nome, "pt-BR")); saveDiar(); }
+  saveRepo(); saveAtrib(); saveMeli();
+}
+const cobRemotoTemEscolha = e => Object.keys(e.atrib || {}).length > 0 || (e.meli || []).length > 0 || (e.repo || []).some(m => m.k && !m.auto);
 const cobTemEscolha = d => Object.keys(ATRIB[d] || {}).length > 0 || (MELI[d] || []).length > 0 || (REPO[d] || []).some(m => m.k && !m.auto);
 /* junta a versão da planilha com a deste aparelho: o que foi escolhido aqui vale, o resto vem da planilha */
 function cobJunta(d, e){
