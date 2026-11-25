@@ -1258,10 +1258,11 @@ function saveAtrib(){
 const saveMeli = () => storeSafe("meli", MELI);
 const saveRepo = () => storeSafe("repo", REPO);
 /* quadro fixo da reposição: entra sozinho todo dia (a partir de "desde") e pode ser mudado na própria aba */
-const REPOFIXO_PADRAO = [{ant:"2452", qtd:1}, {ant:"2432", qtd:3}, {ant:"2453", qtd:1}, {ant:"2426", qtd:1}];
+const REPOFIXO_PADRAO = [{ant:"2432", qtd:3}, {ant:"2452", qtd:1}, {ant:"2453", qtd:1}, {ant:"2426", qtd:1}];
 let REPOFIXO = store.get("repofixo", null);
 if (!REPOFIXO){ REPOFIXO = {on:true, desde:todayKey(), lista:REPOFIXO_PADRAO.map(x => ({...x})), feito:{}}; storeSafe("repofixo", REPOFIXO); }
 REPOFIXO.feito ||= {};
+if (REPOFIXO.v !== 2){ REPOFIXO = {...REPOFIXO, v:2, on:true, desde: REPOFIXO.desde && REPOFIXO.desde < todayKey() ? REPOFIXO.desde : todayKey(), lista: REPOFIXO_PADRAO.map(x => ({...x}))}; storeSafe("repofixo", REPOFIXO); }
 const saveRepoFixo = () => storeSafe("repofixo", REPOFIXO);
 const COB_PULLED = new Set();   // dias em que a planilha já foi consultada (só aplica o quadro fixo depois, pra não atropelar outro aparelho)
 /* marca o dia como alterado e manda pra planilha (se ligada) */
@@ -1533,7 +1534,7 @@ function escalasAntigas(){
 function addRepo(){ const d = S.cday; (REPO[d] ||= []).push({ant:"", k:"", nome:"", id:"", hor:"", turno:""}); saveRepo(); cobMexeu(d); renderCob(); }
 function setRepo(i, campo, v){
   const d = S.cday, r = REPO[d]; if (!r || !r[i]) return;
-  if (campo === "ant") r[i].ant = v;
+  if (campo === "ant"){ if (r[i].fixo){ toast("Essa escala é fixa (prioridade). Pra mudar, use ⚙ Quadro fixo."); renderCob(); return; } r[i].ant = v; }
   else {
     const st = cobState(d), x = v ? st.byKey.get(v) : null;
     if (x){
@@ -1546,15 +1547,29 @@ function setRepo(i, campo, v){
   }
   saveRepo(); cobMexeu(d); renderCob();
 }
-function delRepo(i){ const d = S.cday, r = REPO[d]; if (!r) return; r.splice(i, 1); saveRepo(); cobMexeu(d); renderCob(); }
+function delRepo(i){ const d = S.cday, r = REPO[d]; if (!r) return; if (r[i] && r[i].fixo){ toast("Essa escala é fixa (prioridade). Pra mudar, use ⚙ Quadro fixo."); return; } r.splice(i, 1); saveRepo(); cobMexeu(d); renderCob(); }
 
 /* monta as vagas do dia a partir do quadro fixo (uma vez por dia) */
-function vagasDoFixo(){ const v = []; (REPOFIXO.lista || []).forEach(f => { for (let n = 0; n < (+f.qtd || 0); n++) v.push({ant:String(f.ant), k:"", nome:"", id:"", hor:"", turno:"", auto:true}); }); return v; }
+function vagasDoFixo(){ const v = []; (REPOFIXO.lista || []).forEach(f => { for (let n = 0; n < (+f.qtd || 0); n++) v.push({ant:String(f.ant), k:"", nome:"", id:"", hor:"", turno:"", auto:true, fixo:true}); }); return v; }
+/* as escalas do quadro fixo ficam SEMPRE na reposição do dia (prioridade na hora de pedir diaristas):
+   se faltar alguma vaga fixa (apagada, veio vazia da planilha etc.), ela volta sozinha; as fixas ficam no topo */
 function aplicaQuadroFixo(d){
-  if (!REPOFIXO.on || d < REPOFIXO.desde || REPOFIXO.feito[d] || !COB_PULLED.has(d)) return false;
-  REPOFIXO.feito[d] = 1; saveRepoFixo();
-  if ((REPO[d] || []).length) return false;   // o dia já tem reposição (feita aqui ou em outro aparelho): não mexe
-  REPO[d] = vagasDoFixo(); saveRepo(); return true;
+  if (!REPOFIXO.on || d < REPOFIXO.desde) return false;
+  const r = REPO[d] || []; let mudou = false;
+  const ordem = (REPOFIXO.lista || []).map(f => String(f.ant));
+  (REPOFIXO.lista || []).forEach(f => {
+    const ant = String(f.ant), qtd = +f.qtd || 0;
+    // vagas que já existem com essa escala contam como fixas (inclusive as feitas antes ou em outro aparelho)
+    const ja = r.filter(m => String(m.ant) === ant);
+    ja.slice(0, qtd).forEach(m => { if (!m.fixo){ m.fixo = true; mudou = true; } });
+    for (let n = ja.length; n < qtd; n++){ r.push({ant, k:"", nome:"", id:"", hor:"", turno:"", auto:true, fixo:true}); mudou = true; }
+  });
+  r.forEach(m => { if (m.fixo && !ordem.includes(String(m.ant))){ delete m.fixo; mudou = true; } });
+  const pos = m => m.fixo ? ordem.indexOf(String(m.ant)) : 999;
+  const ord = r.map((m, i) => [m, i]).sort((a, b) => pos(a[0]) - pos(b[0]) || a[1] - b[1]).map(x => x[0]);
+  if (ord.some((m, i) => m !== r[i])) mudou = true;
+  if (mudou){ REPO[d] = ord; REPOFIXO.feito[d] = 1; saveRepoFixo(); saveRepo(); }
+  return mudou;
 }
 /* preenche as vagas automáticas vazias com os primeiros diaristas livres (★ horário perto da escala primeiro) */
 function preencheRepoAuto(d, st){
@@ -1670,10 +1685,10 @@ function renderCob(){
     <div class="mb">${rraw.length ? `<div class="hd"><span>#</span><span>Escala antiga</span><span>Diarista</span><span>Groot ID</span><span></span></div>` + rraw.map((m, i) => {
         const x = repo[i] && repo[i].x;
         return `<div class="ri"><span class="mono s">${i+1}</span>
-        <select class="esel" data-ri="${i}" aria-label="Escala antiga da reposição ${i+1}">${escOpts(m.ant)}</select>
+        <select class="esel" data-ri="${i}" aria-label="Escala antiga da reposição ${i+1}"${m.fixo ? ' disabled title="Escala fixa — prioridade"' : ""}>${escOpts(m.ant)}</select>
         <select class="dsel2${x ? "" : " vazio"}" data-rd="${i}" aria-label="Diarista da reposição ${i+1}">${diarOpts(x ? dKey(x) : "", m.ant)}</select>
         <span class="s mono">${x ? (esc(x.id) || "sem ID") : "–"}${x && x.hor ? ` · ${esc(x.hor)}` : ""}</span>
-        <button class="del" data-rrm="${i}" title="Tirar esta reposição" aria-label="Tirar reposição ${i+1}">✕</button></div>`; }).join("")
+        ${m.fixo ? `<span class="tag repo-t" title="Escala fixa — prioridade ao pedir diaristas">📌 Fixa</span>` : `<button class="del" data-rrm="${i}" title="Tirar esta reposição" aria-label="Tirar reposição ${i+1}">✕</button>`}</div>`; }).join("")
       : `<div class="note" style="padding:4px 2px">Nenhuma reposição de quadro ainda. Clique em "+ Adicionar reposição", escolha a escala antiga na seta e, ao lado, o diarista.</div>`}
       <div class="add"><button id="cRepoAdd" class="ghost">+ Adicionar reposição</button>
         <button id="cFixoBtn" class="ghost" title="Escalas e quantidades que entram sozinhas todo dia">⚙ Quadro fixo (${(REPOFIXO.lista||[]).reduce((a,f) => a + (+f.qtd||0), 0)})</button>
@@ -1889,7 +1904,7 @@ async function cobPull0(d){
     // planilha vazia não apaga escolhas daqui: junta e manda de volta
     const junta = pendente || (!cobRemotoTemEscolha(e) && cobTemEscolha(d));
     if (junta) cobJunta(d, e);
-    else { ATRIB[d] = e.atrib || {}; ATRIBM[d] = e.atribm || {}; MELI[d] = e.meli || []; if (e.repo) REPO[d] = e.repo; }
+    else { ATRIB[d] = e.atrib || {}; ATRIBM[d] = e.atribm || {}; MELI[d] = e.meli || []; if (e.repo && e.repo.length) REPO[d] = e.repo; }
     cobSalvaTudo(d, e);
     if (junta){ COBSYNC[d] = j.at; storeSafe("cobsync", COBSYNC); cobMexeu(d); cobPush(d); }
     else { COBAT[d] = j.at; COBSYNC[d] = j.at; storeSafe("cobat", COBAT); storeSafe("cobsync", COBSYNC); }
