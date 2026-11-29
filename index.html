@@ -1844,6 +1844,8 @@ function cobSyncInfo(){
   el.innerHTML = COB_SYNC.st === "salvando" ? "☁ Salvando…"
     : COB_SYNC.st === "erro" ? `<b style="color:var(--falta)">☁ Não salvou na nuvem:</b> ${esc(COB_SYNC.err)} <button type="button" class="ghost" id="cSyncRetry">Tentar de novo</button>`
     : COB_SYNC.at ? `☁ Salvo na nuvem às ${h(COB_SYNC.at)} — aparece em qualquer aparelho` : "☁ Ligado à nuvem (aparece em qualquer aparelho)";
+  el.innerHTML += ` <button type="button" class="ghost" id="cSyncAll" title="Traz da nuvem tudo que foi feito em outro notebook e manda o que só está neste">⟳ Sincronizar tudo</button>`;
+  const sa = $("#cSyncAll"); if (sa) sa.onclick = () => cobSyncTudo(true);
   const rb = $("#cSyncRetry"); if (rb) rb.onclick = () => cobPush(S.cday);
 }
 function cobPayload(d){
@@ -1873,21 +1875,28 @@ function cobFlush(){
   });
 }
 addEventListener("pagehide", cobFlush);
-/* primeira vez com a nuvem: manda pro banco os dias que já tinham escolhas salvas só neste navegador */
-setTimeout(async () => {
-  if (store.get("cobmig1", false)) return;
-  const dias = [...new Set([...Object.keys(ATRIB), ...Object.keys(MELI), ...Object.keys(REPO)])].filter(d => cobTemEscolha(d)).sort();
-  let falhou = false;
-  for (const d of dias){
-    try{
-      const r = await cobDbLer(d);
-      if (r.estado && cobRemotoTemEscolha(r.estado)){ COB_PULLED.has(d) || await cobPull(d); continue; }
-      COBSUJO[d] = COBAT[d] = Math.max(COBAT[d] || 0, Date.now()); storeSafe("cobat", COBAT); storeSafe("cobsujo", COBSUJO);
-      if (!(await cobPush(d))) { if (COB_SYNC.st === "erro") falhou = true; }
-    }catch(e){ falhou = true; console.warn("migração cobertura", d, e); }
-  }
-  if (!falhou){ store.set("cobmig1", true); if (dias.length) toast(`Cobertura de ${dias.length} ${dias.length === 1 ? "dia enviada" : "dias enviada"} pra nuvem`); }
-}, 6000);
+/* sincroniza um dia com a nuvem: traz o que foi feito em outro aparelho e manda o que só existe aqui */
+async function cobSyncDia(d){
+  const r = await cobDbLer(d);
+  if (r.estado && cobRemotoTemEscolha(r.estado)){ await cobPull(d); return "ok"; }
+  if (!cobTemEscolha(d)) return "vazio";
+  COBSUJO[d] = COBAT[d] = Math.max(COBAT[d] || 0, Date.now()); storeSafe("cobat", COBAT); storeSafe("cobsujo", COBSUJO);
+  await cobPush(d);
+  if (COB_SYNC.st === "erro") throw new Error(COB_SYNC.err);
+  return "enviado";
+}
+/* todos os dias do período da fatura + os dias que têm escolhas neste navegador */
+async function cobSyncTudo(manual){
+  const hoje = todayKey(), dias = new Set([...Object.keys(ATRIB), ...Object.keys(MELI), ...Object.keys(REPO)].filter(d => cobTemEscolha(d)));
+  for (let d = cycleStart(hoje); d <= hoje; d = addDays(d, 1)) if (d >= START) dias.add(d);
+  const lista = [...dias].sort(); let env = 0, falhou = 0;
+  if (manual) toast(`Sincronizando ${lista.length} dias com a nuvem…`);
+  for (const d of lista){ try{ if (await cobSyncDia(d) === "enviado") env++; }catch(e){ falhou++; console.warn("sincronizar", d, e); } }
+  if (!falhou) store.set("cobmig1", true);
+  if (S.tab === "cob") renderCob();
+  if (manual || env || falhou) toast(falhou ? `⚠ ${falhou} ${falhou === 1 ? "dia não sincronizou" : "dias não sincronizaram"} — tente de novo` : `Tudo sincronizado${env ? ` · ${env} ${env === 1 ? "dia enviado" : "dias enviados"} pra nuvem` : ""}`, 5000);
+}
+setTimeout(() => cobSyncTudo(false), 6000);
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") cobFlush(); });
 async function cobLer(d){ return await cobDbLer(d); }
 const COB_PUSHING = new Map();
