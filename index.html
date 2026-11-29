@@ -1600,8 +1600,13 @@ function renderFixoEditor(){
     <div class="note">Vale do próximo dia em diante. Pra usar o quadro novo hoje, salve e clique em "Refazer o dia pelo quadro fixo".</div></div>`;
 }
 const hrRepoDica = r => r.length ? `<span class="note">★ = diarista com horário perto do horário da escala</span>` : "";
+const COB_PULLING = new Set();
+function cobPullSeNaoFez(d){ if (COB_PULLED.has(d) || COB_PULLING.has(d)) return; COB_PULLING.add(d); cobPull(d).finally(() => COB_PULLING.delete(d)); }
+/* com a aba Cobertura aberta: busca da nuvem a cada 20 s e ao voltar pra janela (pega o que foi feito em outro notebook) */
+setInterval(() => { if (S.tab === "cob" && document.visibilityState === "visible" && !COB_PULLING.has(S.cday)) cobPull(S.cday); }, 20000);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && S.tab === "cob") cobPull(S.cday); });
 function renderCob(){
-  const d = S.cday; $("#cPick").value = d; $("#cBig").textContent = br(d); $("#cWd").textContent = WD[wdOf(d)];
+  const d = S.cday; cobPullSeNaoFez(d); $("#cPick").value = d; $("#cBig").textContent = br(d); $("#cWd").textContent = WD[wdOf(d)];
   let st = cobState(d);
   const fixoNovo = aplicaQuadroFixo(d);
   if (fixoNovo) st = cobState(d);
