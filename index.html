@@ -2612,8 +2612,8 @@ async function copyText(t){ try{ await navigator.clipboard.writeText(t); toast("
 
 /* ===== Google Sheets ===== */
 /* Link fixo da Headcount (Apps Script "por fora", só leitura): carrega sozinho em qualquer navegador, inclusive dentro da Central */
-const SHEET_PADRAO = { url: "https://script.google.com/macros/s/AKfycbzio9X-dis7j7mrgv7HMpWqfSvkRNGbzARKx92CzmOJKdpN_9QZ8vnlghpkZFzHwTYV/exec?k=kn-faltas-8371-xyz", every: "15" };
-function sheetCfg(){ const v=store.get("sheet",undefined); if(v===undefined) return SHEET_PADRAO.url ? SHEET_PADRAO : null; return v; }
+const SHEET_PADRAO = { url: "https://script.google.com/macros/s/AKfycbyntIOH7KO5wGtpdZ8A4PBBN5FcBIY40iWAzGfCLzyeAWdk-C-XdZcbyayBuKiMHAcX/exec?k=kn-faltas-8371-xyz", every: "15" };
+function sheetCfg(){ const v=store.get("sheet",undefined); if(v===undefined) return SHEET_PADRAO.url ? SHEET_PADRAO : null; if(v && v.url && /AKfycbzio9X-dis7j7mrgv7HMpWqfSvkRNGbzARKx92CzmOJKdpN_9QZ8vnlghpkZFzHwTYV/.test(v.url)){ store.set("sheet",SHEET_PADRAO); return SHEET_PADRAO; } return v; }
 let sheetTimer=null;
 function sheetCsvUrl(u){
   u=u.trim(); if(!u) return null;
