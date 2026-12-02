@@ -1406,7 +1406,7 @@ function cobState(d){
   const used = new Map(); Object.entries(at).forEach(([ak, dk]) => { if (valid.has(ak) && byKey.has(dk) && !meliSet.has(dk)) used.set(dk, ak); });
   used.forEach((ak, dk) => repoSet.delete(dk));
   const meli = mel.map(m => byKey.get(m.k)).filter(Boolean);
-  const repo = rep.map(m => ({ant: m.ant || "", x: m.k && repoSet.has(m.k) ? byKey.get(m.k) || null : null}));
+  const repo = rep.map((m, i) => ({i, off: !!m.off, ant: m.ant || "", x: m.k && repoSet.has(m.k) ? byKey.get(m.k) || null : null})).filter(r => !r.off);
   const livres = list.filter(x => !used.has(dKey(x)) && !meliSet.has(dKey(x)) && !repoSet.has(dKey(x)));
   return {rows, list, byKey, at, used, livres, meli, meliSet, repo, repoSet, escolhidos};
 }
@@ -1536,7 +1536,7 @@ function escalasAntigas(){
 function addRepo(){ const d = S.cday; (REPO[d] ||= []).push({ant:"", k:"", nome:"", id:"", hor:"", turno:""}); saveRepo(); cobMexeu(d); renderCob(); }
 function setRepo(i, campo, v){
   const d = S.cday, r = REPO[d]; if (!r || !r[i]) return;
-  if (campo === "ant"){ if (r[i].fixo){ toast("Essa escala é fixa (prioridade). Pra mudar, use ⚙ Quadro fixo."); renderCob(); return; } r[i].ant = v; }
+  if (campo === "ant"){ if (r[i].fixo && r[i].fx == null) r[i].fx = String(r[i].ant); r[i].ant = v; }   // vaga fixa: pode trocar a escala (o app lembra de qual escala fixa ela veio)
   else {
     const st = cobState(d), x = v ? st.byKey.get(v) : null;
     if (x){
@@ -1549,7 +1549,11 @@ function setRepo(i, campo, v){
   }
   saveRepo(); cobMexeu(d); renderCob();
 }
-function delRepo(i){ const d = S.cday, r = REPO[d]; if (!r) return; if (r[i] && r[i].fixo){ toast("Essa escala é fixa (prioridade). Pra mudar, use ⚙ Quadro fixo."); return; } r.splice(i, 1); saveRepo(); cobMexeu(d); renderCob(); }
+function delRepo(i){ const d = S.cday, r = REPO[d]; if (!r || !r[i]) return;
+  /* vaga fixa tirada na mão: fica guardada como "tirada" só neste dia, pra não voltar sozinha (↻ Refazer o dia traz de volta) */
+  if (r[i].fixo){ if (r[i].fx == null) r[i].fx = String(r[i].ant); Object.assign(r[i], {off:true, auto:false, k:"", nome:"", id:"", hor:"", turno:""}); }
+  else r.splice(i, 1);
+  saveRepo(); cobMexeu(d); renderCob(); }
 
 /* monta as vagas do dia a partir do quadro fixo (uma vez por dia) */
 function vagasDoFixo(d){ const v = []; fixoDoDia(d).forEach(f => { for (let n = 0; n < (+f.qtd || 0); n++) v.push({ant:String(f.ant), k:"", nome:"", id:"", hor:"", turno:"", auto:true, fixo:true}); }); return v; }
@@ -1562,12 +1566,12 @@ function aplicaQuadroFixo(d){
   lista.forEach(f => {
     const ant = String(f.ant), qtd = +f.qtd || 0;
     // vagas que já existem com essa escala contam como fixas (inclusive as feitas antes ou em outro aparelho)
-    const ja = r.filter(m => String(m.ant) === ant);
+    const ja = r.filter(m => String(m.fx ?? m.ant) === ant);
     ja.slice(0, qtd).forEach(m => { if (!m.fixo){ m.fixo = true; mudou = true; } });
     for (let n = ja.length; n < qtd; n++){ r.push({ant, k:"", nome:"", id:"", hor:"", turno:"", auto:true, fixo:true}); mudou = true; }
   });
-  r.forEach(m => { if (m.fixo && !ordem.includes(String(m.ant))){ delete m.fixo; mudou = true; } });
-  const pos = m => m.fixo ? ordem.indexOf(String(m.ant)) : 999;
+  r.forEach(m => { if (m.fixo && !ordem.includes(String(m.fx ?? m.ant))){ delete m.fixo; delete m.fx; mudou = true; } });
+  const pos = m => m.off ? 1000 : m.fixo ? ordem.indexOf(String(m.fx ?? m.ant)) : 999;
   const ord = r.map((m, i) => [m, i]).sort((a, b) => pos(a[0]) - pos(b[0]) || a[1] - b[1]).map(x => x[0]);
   if (ord.some((m, i) => m !== r[i])) mudou = true;
   if (mudou){ REPO[d] = ord; REPOFIXO.feito[d] = 1; saveRepoFixo(); saveRepo(); }
@@ -1575,10 +1579,10 @@ function aplicaQuadroFixo(d){
 }
 /* preenche as vagas automáticas vazias com os primeiros diaristas livres (★ horário perto da escala primeiro) */
 function preencheRepoAuto(d, st){
-  const r = REPO[d] || []; if (!r.some(m => m.auto && !m.k)) return false;
+  const r = REPO[d] || []; if (!r.some(m => m.auto && !m.off && !m.k)) return false;
   const livres = st.livres.filter(x => !st.escolhidos.has(dKey(x))); let mudou = false;
   r.forEach(m => {
-    if (!m.auto || m.k || !livres.length) return;
+    if (!m.auto || m.off || m.k || !livres.length) return;
     const hr = horMin(horDaChave(chaveDaEscala(m.ant)));
     const perto = x => hr != null && horMin(x.hor) != null && Math.abs(horMin(x.hor) - hr) <= 60;
     let i = livres.findIndex(perto); if (i < 0) i = 0;
@@ -1687,15 +1691,15 @@ function renderCob(){
     pool.sort((a,b) => (perto(b) - perto(a)) || a.nome.localeCompare(b.nome, "pt-BR"));
     return `<option value="">${pool.length ? "— escolher diarista —" : "Nenhum diarista livre"}</option>` + pool.map(x => `<option value="${esc(dKey(x))}"${dKey(x) === cur ? " selected" : ""}>${perto(x) ? "★ " : ""}${esc(title(x.nome))}${x.hor ? ` (${esc(x.hor)})` : ""}</option>`).join("");
   };
-  const rraw = REPO[d] || [];
+  const rraw = REPO[d] || [], rvis = rraw.map((m, i) => [m, i]).filter(([m]) => !m.off);
   $("#cRepo").innerHTML = `<div class="mh"><span>REPOSIÇÃO DE QUADRO</span><small>${repo.filter(r => r.x).length} de ${repo.length} ${repo.length === 1 ? "vaga preenchida" : "vagas preenchidas"}</small></div>
-    <div class="mb">${rraw.length ? `<div class="hd"><span>#</span><span>Escala antiga</span><span>Diarista</span><span>Groot ID</span><span></span></div>` + rraw.map((m, i) => {
-        const x = repo[i] && repo[i].x;
-        return `<div class="ri"><span class="mono s">${i+1}</span>
-        <select class="esel" data-ri="${i}" aria-label="Escala antiga da reposição ${i+1}"${m.fixo ? ' disabled title="Escala fixa — prioridade"' : ""}>${escOpts(m.ant)}</select>
+    <div class="mb">${rvis.length ? `<div class="hd"><span>#</span><span>Escala antiga</span><span>Diarista</span><span>Groot ID</span><span></span></div>` + rvis.map(([m, i], n) => {
+        const x = (repo.find(r => r.i === i) || {}).x;
+        return `<div class="ri"><span class="mono s">${n+1}</span>
+        <select class="esel" data-ri="${i}" aria-label="Escala antiga da reposição ${i+1}"${m.fixo ? ' title="Escala fixa — pode trocar só neste dia"' : ""}>${escOpts(m.ant)}</select>
         <select class="dsel2${x ? "" : " vazio"}" data-rd="${i}" aria-label="Diarista da reposição ${i+1}">${diarOpts(x ? dKey(x) : "", m.ant)}</select>
         <span class="s mono">${x ? (esc(x.id) || "sem ID") : "–"}${x && x.hor ? ` · ${esc(x.hor)}` : ""}</span>
-        ${m.fixo ? `<span class="tag repo-t" title="Escala fixa — prioridade ao pedir diaristas">📌 Fixa</span>` : `<button class="del" data-rrm="${i}" title="Tirar esta reposição" aria-label="Tirar reposição ${i+1}">✕</button>`}</div>`; }).join("")
+        <span style="display:flex;gap:6px;align-items:center">${m.fixo ? `<span class="tag repo-t" title="Escala fixa — entra sozinha todo dia; aqui pode trocar ou tirar só neste dia">📌 Fixa</span>` : ""}<button class="del" data-rrm="${i}" title="${m.fixo ? "Tirar esta vaga fixa só neste dia" : "Tirar esta reposição"}" aria-label="Tirar reposição ${n+1}">✕</button></span></div>`; }).join("")
       : `<div class="note" style="padding:4px 2px">Nenhuma reposição de quadro ainda. Clique em "+ Adicionar reposição", escolha a escala antiga na seta e, ao lado, o diarista.</div>`}
       <div class="add"><button id="cRepoAdd" class="ghost">+ Adicionar reposição</button>
         <button id="cFixoBtn" class="ghost" title="Escalas e quantidades que entram sozinhas todo dia">⚙ Quadro fixo (${(REPOFIXO.lista||[]).reduce((a,f) => a + (+f.qtd||0), 0)})</button>
@@ -2068,9 +2072,9 @@ async function cobParaExport(src, a, b){
 
 /* dados da aba Reposição de Quadro da fatura: escala antiga + diarista de cada dia do período */
 function repoParaExport(a, b){
-  return Object.keys(REPO).filter(d => d >= a && d <= b && (REPO[d] || []).length).sort().map(d => {
+  return Object.keys(REPO).filter(d => d >= a && d <= b && (REPO[d] || []).some(m => !m.off)).sort().map(d => {
     const st = cobState(d);
-    return {d, rows: st.repo.map((r, i) => { const m = (REPO[d] || [])[i] || {}; const x = r.x;
+    return {d, rows: st.repo.map(r => { const m = (REPO[d] || [])[r.i] || {}; const x = r.x;
       const ch = chaveDaEscala(r.ant);
       return {ant: r.ant || "", esc: ch || "", hor: horDaChave(ch), nome: x ? x.nome : "", id: x ? (x.id || "") : "", dhor: x ? (x.hor || "") : (m.hor || "")}; })};
   });
