@@ -1834,7 +1834,7 @@ let COB_SYNC = {st:"", at:0, err:""}; const COB_TIMERS = new Map();
 const COB_DB = {url: DIAR_DB.url, key: DIAR_DB.key};
 const cobDbHead = () => { const h = {apikey: COB_DB.key, "Content-Type": "application/json"}; if (/^eyJ/.test(COB_DB.key)) h.Authorization = "Bearer " + COB_DB.key; return h; };
 async function cobDbLer(d){
-  const r = await fetch(`${COB_DB.url}/rest/v1/cobertura_abs?dia=eq.${d}&select=at,estado&_=${Date.now()}`, {headers: cobDbHead(), cache:"no-store", signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined});
+  const r = await fetch(`${COB_DB.url}/rest/v1/cobertura_abs?dia=eq.${d}&select=at,estado`, {headers: cobDbHead(), cache:"no-store", signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined});
   if (!r.ok) throw new Error("banco HTTP " + r.status);
   const a = await r.json();
   return a.length ? {ok:true, at:Number(a[0].at) || 0, estado:a[0].estado || null} : {ok:true, at:0, estado:null};
@@ -1884,6 +1884,16 @@ addEventListener("pagehide", cobFlush);
 /* sincroniza um dia com a nuvem: traz o que foi feito em outro aparelho e manda o que só existe aqui */
 async function cobSyncDia(d){
   const r = await cobDbLer(d);
+  /* recuperação (uma vez por aparelho): a leitura da nuvem falhava, então cada computador ficou com escolhas só dele.
+     Junta as escolhas deste aparelho com as da nuvem (as daqui valem) e manda de volta, sem apagar o que outro aparelho já subiu. */
+  if (!store.get("cobrecup1", false) && cobTemEscolha(d)){
+    if (r.estado){ cobJunta(d, r.estado); cobSalvaTudo(d, r.estado); }
+    COBSUJO[d] = COBAT[d] = Math.max(COBAT[d] || 0, Date.now(), (r.at || 0) + 1); storeSafe("cobat", COBAT); storeSafe("cobsujo", COBSUJO);
+    COBSYNC[d] = r.at || 0; storeSafe("cobsync", COBSYNC);
+    await cobPush(d);
+    if (COB_SYNC.st === "erro") throw new Error(COB_SYNC.err);
+    return "enviado";
+  }
   if (r.estado && cobRemotoTemEscolha(r.estado)){ await cobPull(d); return "ok"; }
   if (!cobTemEscolha(d)) return "vazio";
   COBSUJO[d] = COBAT[d] = Math.max(COBAT[d] || 0, Date.now()); storeSafe("cobat", COBAT); storeSafe("cobsujo", COBSUJO);
@@ -1898,7 +1908,7 @@ async function cobSyncTudo(manual){
   const lista = [...dias].sort(); let env = 0, falhou = 0;
   if (manual) toast(`Sincronizando ${lista.length} dias com a nuvem…`);
   for (const d of lista){ try{ if (await cobSyncDia(d) === "enviado") env++; }catch(e){ falhou++; console.warn("sincronizar", d, e); } }
-  if (!falhou) store.set("cobmig1", true);
+  if (!falhou){ store.set("cobmig1", true); store.set("cobrecup1", true); }
   if (S.tab === "cob") renderCob();
   if (manual || env || falhou) toast(falhou ? `⚠ ${falhou} ${falhou === 1 ? "dia não sincronizou" : "dias não sincronizaram"} — tente de novo` : `Tudo sincronizado${env ? ` · ${env} ${env === 1 ? "dia enviado" : "dias enviados"} pra nuvem` : ""}`, 5000);
 }
