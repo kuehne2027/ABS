@@ -791,6 +791,7 @@ function recompute(){
   const m = new Map(tiraFolgas(SRC).map(r=>[rowKey(r),r]));
   LOCAL.forEach(l=>{ const k=rowKey(l); if(l.del) m.delete(k); else m.set(k,{id:l.id,nome:l.nome,mat:l.mat,cargo:l.cargo,d:l.d,tipo:l.tipo}); });
   DATA=enrich([...m.values()].filter(r=>r.d>=START));
+  absSnapLater();
 }
 /* matrícula e cargo por Groot ID (ou nome): fatura anterior + lista de colaboradores + o que foi digitado no app */
 let MATS = store.get("mats", {});   // idKey ou nome -> {mat, cargo}
@@ -1102,10 +1103,10 @@ async function handleBaseFile(f){
 }
 
 /* ===== Lançamento diário ===== */
-function saveLocal(){ store.set("launch",LOCAL); }
+function saveLocal(){ store.set("launch",LOCAL); absAjPush(); }
 function unvalidate(d){ if(VALID[d]){ delete VALID[d]; store.set("valid",VALID); } }
 function afterChange(d){ unvalidate(d); saveLocal(); recompute(); rebuildFilters(); renderLanc(); }
-function putRecord(rec){ LOCAL=LOCAL.filter(x=>rowKey(x)!==rowKey(rec)); LOCAL.push(rec); }
+function putRecord(rec){ LOCAL=LOCAL.filter(x=>rowKey(x)!==rowKey(rec)); LOCAL.push({...rec,t:Date.now()}); }
 function addAbsence(p, tipo){
   const d=S.lday; const rec={id:p.id,nome:p.nome,mat:p.mat||knownMat(p.id,p.nome),cargo:p.cargo,d,tipo};
   if(p.sit && norm(p.sit)!=="ATIVO") setTimeout(()=>toast(`Atenção: ${title(p.nome)} está como ${p.sit} na lista`),400);
@@ -1115,7 +1116,7 @@ function addAbsence(p, tipo){
 function changeTipo(key,tipo){ const r=DATA.find(x=>rowKey(x)===key); if(!r) return; putRecord({...r,tipo}); afterChange(r.d); }
 function removeRec(key){ const r=DATA.find(x=>rowKey(x)===key); if(!r) return;
   const inSrc=SRC.some(x=>rowKey(x)===key);
-  LOCAL=LOCAL.filter(x=>rowKey(x)!==key); if(inSrc) LOCAL.push({...r,del:true});
+  LOCAL=LOCAL.filter(x=>rowKey(x)!==key); LOCAL.push({id:r.id,nome:r.nome,mat:r.mat,cargo:r.cargo,d:r.d,tipo:r.tipo,del:true,t:Date.now()});   // fica marcado como removido (também no banco), mesmo se só existia no app
   afterChange(r.d); toast(`${title(r.nome)} removido(a) de ${brShort(r.d)}`); }
 function lancInput(){
   const raw=$("#lId").value.trim(); if(!raw) return;
@@ -1189,7 +1190,7 @@ function renderLanc(){
   $("#lTable").querySelectorAll("select.tsel").forEach(s=>s.addEventListener("change",()=>changeTipo(s.dataset.k,s.value)));
   $("#lTable").querySelectorAll("[data-del]").forEach(b=>b.addEventListener("click",()=>removeRec(b.dataset.del)));
   $("#lTable").querySelectorAll("input.matIn").forEach(inp=>{ const save=()=>{ const v=inp.value.trim(); if(!v||inp._done) return; inp._done=true; setTimeout(()=>doSave(v),0); }; const doSave=(v)=>{ const r=DATA.find(x=>rowKey(x)===inp.dataset.k); if(!r) return;
-      const mat=toId(v); putRecord({...r,mat}); MATS[idKey(r.id)||"N:"+norm(r.nome)]={mat,cargo:r.cargo||""}; store.set("mats",MATS);
+      const mat=toId(v); putRecord({...r,mat}); MATS[idKey(r.id)||"N:"+norm(r.nome)]={mat,cargo:r.cargo||""}; store.set("mats",MATS); absMatsLater();
       const b=store.get("base",null); const list=BASE.map(p=>((idKey(p.id)&&idKey(p.id)===idKey(r.id))||(!idKey(p.id)&&norm(p.nome)===norm(r.nome)))?{...p,mat}:p);
       store.set("base",{list,name:b?.name||"lista",at:b?.at||Date.now()}); loadBase(); afterChange(r.d); toast(`Matrícula salva para ${title(r.nome)}`); };
     inp.addEventListener("keydown",e=>{ if(e.key==="Enter") save(); }); inp.addEventListener("change",save); });
@@ -2769,7 +2770,7 @@ $("#matsClose").addEventListener("click",()=>$("#dlgMats").close());
 $("#matsGo").addEventListener("click",()=>{ let n=0;
   $("#matsList").querySelectorAll("tr[data-k]").forEach(tr=>{ const v=tr.querySelector(".mMat").value.trim(), c=tr.querySelector(".mCargo").value.trim(); if(!v && !c) return;
     const k=tr.dataset.k; MATS[k]={mat:v?toId(v):(MATS[k]?.mat||""), cargo:c||MATS[k]?.cargo||""}; if(v) n++; });
-  store.set("mats",MATS); recompute(); rebuildFilters(); render(); $("#dlgMats").close(); toast(n?`${n} matrículas salvas`:"Nada alterado"); });
+  store.set("mats",MATS); absMatsLater(); recompute(); rebuildFilters(); render(); $("#dlgMats").close(); toast(n?`${n} matrículas salvas`:"Nada alterado"); });
 $("#baseClose").addEventListener("click",()=>$("#dlgBase").close());
 $("#pickBase").addEventListener("click",()=>$("#baseIn").click());
 $("#baseIn").addEventListener("change",e=>{ const f=e.target.files[0]; if(f) handleBaseFile(f).then(()=>$("#dlgBase").close()); e.target.value=""; });
@@ -2821,6 +2822,106 @@ document.addEventListener("visibilitychange",()=>{ if(document.visibilityState!=
 setInterval(()=>{ if(S.tab==="cob" && document.visibilityState==="visible") loadDiarDB(true); }, 120000);
 
 let _rz; window.addEventListener("resize",()=>{ clearTimeout(_rz); _rz=setTimeout(()=>{ if(S.tab==="dia"||S.tab==="ciclo"||S.tab==="lanc") render(); },200); });
+/* ===== Base ABS no banco (Supabase "operação"): ABS do dia, ajustes feitos no app e matrículas =====
+   Tudo que antes ficava só neste navegador vai para o banco (tabelas abs_registros, abs_ajustes e abs_matriculas).
+   O banco guarda a versão anterior de cada mudança (abs_historico), e a planilha central puxa daqui. */
+var ABS_SNAP_OK = false;                         // só grava a lista de ABS depois de trazer os ajustes do banco nesta abertura
+var AJ_SENT = store.get("ajsent", {});           // chave -> versão (t) do ajuste que o banco já tem
+var MATS_SYNC = store.get("matsync", {});        // chave -> "matrícula|cargo" que este aparelho e o banco já combinaram
+async function absReq(path, opt){
+  opt = opt || {};
+  const r = await fetch(`${DIAR_DB.url}/rest/v1/${path}`, {...opt, cache:"no-store",
+    headers: {apikey: DIAR_DB.key, "Content-Type": "application/json", ...(opt.headers || {})}});
+  if (!r.ok){ const t = await r.text().catch(() => ""); throw new Error(`banco HTTP ${r.status} ${t.slice(0,120)}`); }
+  return r;
+}
+async function absUpsert(tab, rows){
+  for (let i = 0; i < rows.length; i += 400)
+    await absReq(`${tab}?on_conflict=chave`, {method:"POST", headers:{Prefer:"resolution=merge-duplicates,return=minimal"}, body: JSON.stringify(rows.slice(i, i + 400))});
+}
+async function absLerTudo(path){
+  const out = [];
+  for (let off = 0; ; off += 1000){
+    const a = await (await absReq(`${path}&order=chave&limit=1000&offset=${off}`)).json();
+    out.push(...a); if (a.length < 1000) return out;
+  }
+}
+/* ajustes (lançamentos, troca de tipo, remoções): o mais novo vale, em qualquer aparelho */
+function absAjPush(){ clearTimeout(absAjPush._t); absAjPush._t = setTimeout(absAjPush0, 1500); }
+async function absAjPush0(){
+  const rows = LOCAL.filter(l => AJ_SENT[rowKey(l)] !== (l.t || 0)).map(l => ({chave: rowKey(l), dados: l, t: l.t || 0}));
+  if (!rows.length) return;
+  try{ await absUpsert("abs_ajustes", rows); rows.forEach(r => AJ_SENT[r.chave] = r.t); store.set("ajsent", AJ_SENT); }
+  catch(e){ console.warn("ajustes no banco", e); }
+}
+async function absAjPull(){
+  const arr = await absLerTudo("abs_ajustes?select=chave,dados,t");
+  const m = new Map(LOCAL.map(l => [rowKey(l), l])); let mudou = false;
+  arr.forEach(x => {
+    const l = m.get(x.chave), t = Number(x.t) || 0;
+    if (!l || t > (l.t || 0)){ m.set(x.chave, {...x.dados, t}); mudou = true; }
+    if (!l || t >= (l.t || 0)) AJ_SENT[x.chave] = t;
+  });
+  store.set("ajsent", AJ_SENT);
+  if (mudou){ LOCAL = [...m.values()]; store.set("launch", LOCAL); recompute(); rebuildFilters(); render(); }
+  await absAjPush0();   // manda o que só existe neste aparelho
+}
+/* matrículas digitadas no app */
+function absMatsLater(){ clearTimeout(absMatsLater._t); absMatsLater._t = setTimeout(absMatsSync, 1500); }
+async function absMatsSync(){
+  try{
+    const mv = v => `${v && v.mat != null ? v.mat : ""}|${(v && v.cargo) || ""}`;
+    const arr = await absLerTudo("abs_matriculas?select=chave,matricula,cargo");
+    let mudou = false;
+    arr.forEach(x => {
+      const k = x.chave, dv = `${x.matricula || ""}|${x.cargo || ""}`, lv = MATS[k] ? mv(MATS[k]) : null;
+      if (lv === dv){ MATS_SYNC[k] = dv; return; }
+      if (lv === null || lv === MATS_SYNC[k]){ MATS[k] = {mat: x.matricula || "", cargo: x.cargo || ""}; MATS_SYNC[k] = dv; mudou = true; }
+    });
+    const env = Object.entries(MATS).filter(([k, v]) => mv(v) !== MATS_SYNC[k])
+      .map(([k, v]) => ({chave: k, matricula: v.mat === "" || v.mat == null ? null : String(v.mat), cargo: v.cargo || null}));
+    await absUpsert("abs_matriculas", env);
+    env.forEach(r => MATS_SYNC[r.chave] = `${r.matricula || ""}|${r.cargo || ""}`);
+    store.set("matsync", MATS_SYNC);
+    if (mudou){ store.set("mats", MATS); recompute(); rebuildFilters(); render(); }
+  }catch(e){ console.warn("matrículas no banco", e); }
+}
+/* lista final de ABS (Headcount + ajustes - folgas), no formato da fatura */
+function absSnapLater(){ clearTimeout(absSnapLater._t); absSnapLater._t = setTimeout(absSnap, 4000); }
+async function absSnap(){
+  if (!ABS_SNAP_OK || absSnap._rodando) return;
+  // só com a Headcount recém-lida, para um aparelho desatualizado nunca apagar ABS do banco
+  if (!(SOURCE && SOURCE.kind === "sheet" && !SOURCE.err && SOURCE.at && Date.now() - SOURCE.at < 30 * 60000)) return;
+  absSnap._rodando = true;
+  try{
+    const hoje = todayKey(), txt = v => v === "" || v == null ? null : String(v);
+    const manual = new Set(LOCAL.filter(l => !l.del).map(rowKey));
+    const rows = DATA.filter(r => r.d >= START && r.d <= hoje).map(r => {
+      let e = {}; try{ e = BASE ? escInfo(r) : {}; }catch(_){}
+      const cs = cycleStart(r.d);
+      return {chave: rowKey(r), dia: r.d, groot_id: txt(r.id), nome: r.nome || null, matricula: txt(r.mat), cargo: r.cargo || null, tipo: r.tipo || null,
+        escala: e.esc || null, escala_antiga: txt(e.ant), horario: e.hor || null, ciclo: `${br(cs)} a ${br(cycleEnd(cs))}`, ativo: true, origem: manual.has(rowKey(r)) ? "app" : "headcount"};
+    });
+    const db = await absLerTudo(`abs_registros?select=chave,dia,groot_id,nome,matricula,cargo,tipo,escala,escala_antiga,horario,ciclo,ativo,origem&dia=gte.${START}`);
+    const dbm = new Map(db.map(x => [x.chave, x]));
+    const cols = ["dia","groot_id","nome","matricula","cargo","tipo","escala","escala_antiga","horario","ciclo","ativo","origem"];
+    rows.forEach(r => { const d = dbm.get(r.chave); if (!d) return; ["matricula","cargo","escala","escala_antiga","horario"].forEach(c => { if (r[c] == null && d[c] != null) r[c] = d[c]; }); });
+    const env = rows.filter(r => { const d = dbm.get(r.chave); return !d || cols.some(c => String(d[c] ?? "") !== String(r[c] ?? "")); });
+    // tira do ativo o que saiu da Headcount (ou foi removido no app), só nos dias que a Headcount cobre agora
+    const srcDias = SRC.map(r => r.d).filter(d => d >= START).sort();
+    const vivos = new Set(rows.map(r => r.chave));
+    const desl = srcDias.length > 20 ? db.filter(x => x.ativo && !vivos.has(x.chave) && x.dia >= srcDias[0] && x.dia <= hoje).map(x => ({...x, ativo: false})) : [];
+    await absUpsert("abs_registros", [...env, ...desl]);
+  }catch(e){ console.warn("ABS no banco", e); }
+  finally{ absSnap._rodando = false; }
+}
+async function absDbSync(){
+  try{ await absAjPull(); ABS_SNAP_OK = true; }catch(e){ console.warn("ajustes do banco", e); }
+  await absMatsSync();
+  absSnapLater();
+}
+setTimeout(absDbSync, 2500);
+setInterval(() => { if (document.visibilityState === "visible") absDbSync(); }, 5 * 60000);
 /* ===== Início ===== */
 (function boot(){
   const saved=store.get("data",null);
