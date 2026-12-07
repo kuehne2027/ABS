@@ -387,7 +387,7 @@ select.dsel.vazio{border-color:var(--warn);color:var(--warn);font-weight:600}
           <select id="calcArr"><option value="cima">Para cima (padrão)</option><option value="baixo">Para baixo</option><option value="proximo">Mais próximo</option></select></div>
       </div>
       <div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
-        <button type="button" id="calcPuxar">Puxar ABS lançados no dia</button>
+        <button type="button" id="calcPuxar">Puxar ABS e diaristas do dia</button>
         <span class="note" id="calcPuxarInfo" style="margin:0"></span>
       </div>
       <div class="calc-hc" id="calcHC">
@@ -676,7 +676,7 @@ function fmtHor(v){
   return String(v).trim();
 }
 let GINFO = (()=>{ try{ return JSON.parse(localStorage.getItem("knfaltas:ginfo"))||{}; }catch(e){ return {}; } })();
-const GRID_TIPOS = { "F":"FALTA", "AT":"ATESTADO" };
+const GRID_TIPOS = { "F":"FALTA", "FALTA":"FALTA", "FT":"FALTA", "AT":"ATESTADO", "ATESTADO":"ATESTADO", "ATEST":"ATESTADO" };
 const GRID_FOLGA = new Set(["FO","FOLGA","FOL","DSR","FG"]);
 /* folgas lidas da grade: usadas pra descobrir o dia de folga de cada escala */
 let GRID_FO = (()=>{ try{ return JSON.parse(localStorage.getItem("knfaltas:gridfo"))||{pess:[],fo:[]}; }catch(e){ return {pess:[],fo:[]}; } })();
@@ -705,7 +705,7 @@ function parseGrid(aoa){
     store.set("ginfo",GINFO);
   }
   const num = v => { const s=String(v ?? "").trim(); if(!s) return ""; const n=Number(s.replace(/\.0$/,"")); return isNaN(n)? s : n; };
-  const out=[], pess=[], fo=[];
+  const out=[], pess=[], fo=[], ab=[];
   for (let i=h+1;i<aoa.length;i++){
     const r=aoa[i]||[]; const nome=String(r[iN]??"").trim(); if(!nome) continue;
     const pid = iId>=0?num(r[iId]):"";
@@ -714,11 +714,12 @@ function parseGrid(aoa){
       const cel = norm(r[j]);
       if (GRID_FOLGA.has(cel)){ fo.push([pess.length-1, d]); continue; }
       const tipo = GRID_TIPOS[cel]; if(!tipo) continue;
+      ab.push([pess.length-1, d]);
       out.push({ id: iId>=0?num(r[iId]):"", nome, mat: iMat>=0?num(r[iMat]):"", cargo: iCargo>=0?String(r[iCargo]??"").trim():"", d, tipo });
     }
   }
   if (!out.length) throw new Error(`Li a grade (${dateCols.length} dias), mas não achei nenhuma célula com F ou AT.`);
-  GRID_FO = {pess, fo}; store.set("gridfo", GRID_FO);
+  GRID_FO = {pess, fo, abs:ab}; store.set("gridfo", GRID_FO);
   return {rows:out, skipped:0, grid:true};
 }
 function parseRows(aoa){
@@ -771,17 +772,30 @@ const rowKey = r => `${r.id||norm(r.nome)}|${r.d}`;
 /* Dia de folga da escala: se metade ou mais das pessoas da mesma escala estão com FO naquele dia,
    o dia é folga da escala — um F/AT da planilha nesse dia (ex.: atestado lançado no período inteiro) não conta. */
 let FOLGA_IGN = [];
-function escKeyDe(id, nome){ const e = BASE ? escInfo({id, nome}) : ((idKey(id) && GINFO[idKey(id)]) || escPorNome(nome) || {}); const k = norm(e.esc || e.ant || ""); return k || null; }
+/* chave da escala no formato curto (ex.: C2-06h). Usa primeiro a escala da própria grade da Headcount,
+   para a chave não mudar quando o app carrega as escalas do Painel KN (que trazem só o turno). */
+function escKeyDe(id, nome){
+  const g = (idKey(id) && GINFO[idKey(id)]) || null;
+  const e = g && (g.esc || g.ant) ? g : (BASE ? escInfo({id, nome}) : (escPorNome(nome) || {}));
+  const k = chaveDaEscala(e.esc) || chaveDaEscala(e.ant) || (/^\d+$/.test(String(e.ant||"").trim()) ? "ANT-" + String(e.ant).trim() : "");
+  return k || null;
+}
 function diasFolgaEscala(){
   const P = GRID_FO.pess||[], FO = GRID_FO.fo||[]; if (!FO.length) return null;
   const escDe = P.map(([id,nome]) => escKeyDe(id,nome));
   const membros = {}; escDe.forEach(k => { if (k) membros[k] = (membros[k]||0)+1; });
   const cont = {}; FO.forEach(([i,d]) => { const k = escDe[i]; if (!k) return; const c = k+"|"+d; cont[c] = (cont[c]||0)+1; });
-  const folga = new Set(); Object.entries(cont).forEach(([c,n]) => { const k = c.split("|")[0]; if (n >= 1 && n/membros[k] >= 0.5) folga.add(c); });
+  // quem está com F/AT no dia não entra na conta (senão uma escala com muitas faltas parece "de folga")
+  const abs = {}; (GRID_FO.abs||[]).forEach(([i,d]) => { const k = escDe[i]; if (!k) return; const c = k+"|"+d; abs[c] = (abs[c]||0)+1; });
+  // folga da escala = pelo menos 3 pessoas com FO e 60% ou mais de quem não faltou
+  const folga = new Set(); Object.entries(cont).forEach(([c,n]) => { const k = c.split("|")[0]; const base = membros[k] - (abs[c]||0); if (n >= 3 && base > 0 && n/base >= 0.6) folga.add(c); });
   return folga;
 }
+/* Conta TODAS as F e AT da Headcount, exatamente como estão na planilha (sem descartar nada sozinho).
+   A conferência é feita pela equipe; se algo estiver errado, corrige na planilha ou no app. */
 function tiraFolgas(rows){
   FOLGA_IGN = [];
+  return rows;
   let folga; try{ folga = diasFolgaEscala(); }catch(e){ console.warn("folga", e); return rows; }
   if (!folga || !folga.size) return rows;
   try{ return rows.filter(r => { const k = escKeyDe(r.id, r.nome); if (k && folga.has(k+"|"+r.d)){ FOLGA_IGN.push(r); return false; } return true; }); }
@@ -2123,7 +2137,8 @@ function calcSave(){ store.set("calc", CALC); renderCalc(); }
 /* ===== Quadro do dia pela planilha Headcount (aba "Preseça KN": uma coluna por dia com P, FO, F, AT…) ===== */
 const HC_PRES = {id:"1j8VQgyyMQ4eduPRdBhB4twVxim__vpdgWBwoc0lvduQ", gid:"1104254786"};
 let HCP = {at:0, dias:null, err:"", loading:null};   // dias: "aaaa-mm-dd" -> {CÓDIGO: qtd}
-let CALC_FORA = new Set(store.get("calcFora", ["FO", "FOLGA", ""]));   // códigos que NÃO entram no quadro
+let CALC_FORA = new Set(store.get("calcFora", ["FO", "FOLGA", "DAY OFF", ""]));   // códigos que NÃO entram no quadro
+if (!store.get("calcForaV2", false)){ CALC_FORA.add("DAY OFF"); store.set("calcFora", [...CALC_FORA]); store.set("calcForaV2", true); }
 const hcCod = v => String(v == null ? "" : v).trim().toUpperCase().replace(/\s+/g, " ");
 function hcData(t){ const m = String(t||"").trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/); return m ? `${m[3]}-${m[2].padStart(2,"0")}-${m[1].padStart(2,"0")}` : null; }
 async function loadHCPres(forcar){
@@ -2184,7 +2199,21 @@ function calcAplicaHC(forcar){
 $("#calcHCBtn").addEventListener("click", async () => { const b = $("#calcHCBtn"); b.disabled = true; b.textContent = "Lendo…"; await loadHCPres(true); b.disabled = false; b.textContent = "Atualizar do HC"; calcAplicaHC(true); });
 $("#calcArr").addEventListener("change", e => { CALC.arr = e.target.value; calcSave(); });
 $("#calcData").addEventListener("change", () => { CALC.dia = $("#calcData").value; CALC.diaEm = todayKey(); store.set("calc", CALC); calcAplicaHC(true); });
-$("#calcPuxar").addEventListener("click", () => { const d = $("#calcData").value; if (!d) return; CALC.abs = calcAbsDoDia(d); $("#calcAbs").value = CALC.abs; calcSave(); });
+/* diaristas lançados no app de Diaristas naquele dia (mesmo banco da aba Cobertura) */
+async function calcDiarDoDia(d){
+  const c = cobCfg(); if (!c.url || !c.key) return null;
+  const h = {apikey: c.key.trim()}; if (/^eyJ/.test(c.key.trim())) h.Authorization = "Bearer " + c.key.trim();
+  const res = await fetch(`${c.url.trim().replace(/\/+$/,"")}/rest/v1/${encodeURIComponent(c.table || "historico_diarias")}?select=nome,groot_id&data=eq.${d}`, {headers:h, cache:"no-store"});
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const seen = new Set(); (await res.json()).forEach(x => { const k = x.groot_id ? idKey(toId(x.groot_id)) : norm(x.nome); if (k) seen.add(k); });
+  return seen.size;
+}
+$("#calcPuxar").addEventListener("click", async () => {
+  const d = $("#calcData").value; if (!d) return;
+  CALC.abs = calcAbsDoDia(d); $("#calcAbs").value = CALC.abs; calcSave();
+  try{ const n = await calcDiarDoDia(d); if (n != null){ CALC.diar = n; $("#calcDiar").value = n; calcSave(); toast(`${CALC.abs} ABS e ${n} diaristas em ${br(d)}`); } }
+  catch(e){ toast("ABS puxado. Não consegui ler os diaristas: " + e.message); }
+});
 $("#calcLimpar").addEventListener("click", () => { CALC.quadro = ""; CALC.abs = ""; CALC.diar = ""; ["#calcQuadro","#calcAbs","#calcDiar"].forEach(id => $(id).value = ""); calcSave(); $("#calcQuadro").focus(); });
 $("#calcCopiar").addEventListener("click", async () => {
   const b = $("#calcCopiar");
